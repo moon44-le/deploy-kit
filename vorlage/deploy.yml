@@ -1,0 +1,55 @@
+# Deployment über das gemeinsame deploy-kit (Ablauf, Secrets, Einrichtung: dessen README).
+#
+#   Push auf develop → Staging, Push auf main → Produktion.
+#   Von Hand (Actions → „Deployment“ → Run workflow): Umgebung und Stand wählen – zugleich der Rollback.
+#
+# Ist die CI rot, wird nichts hochgeladen. Projektspezifisch sind nur ci.yml und public_exclude.
+
+name: Deployment
+
+on:
+  push:
+    branches: [develop, main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Umgebung
+        type: choice
+        options: [staging, production]
+        default: staging
+      ref:
+        description: Commit, Branch oder Tag (leer = gewählter Branch)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.ref }}
+
+  deploy:
+    needs: ci
+    # Fester Commit statt Branch: Änderungen am Kit wirken erst, wenn der Verweis hier angehoben wird.
+    uses: KONTO/deploy-kit/.github/workflows/deploy.yml@COMMIT
+    with:
+      target: ${{ inputs.target }}
+      ref: ${{ inputs.ref }}
+      public_exclude: ''
+    secrets:
+      STAGING_SFTP_HOST: ${{ secrets.STAGING_SFTP_HOST }}
+      STAGING_SFTP_USER: ${{ secrets.STAGING_SFTP_USER }}
+      STAGING_SFTP_PASSWORD: ${{ secrets.STAGING_SFTP_PASSWORD }}
+      STAGING_SFTP_PATH: ${{ secrets.STAGING_SFTP_PATH }}
+      STAGING_SFTP_KNOWN_HOSTS: ${{ secrets.STAGING_SFTP_KNOWN_HOSTS }}
+      PROD_SFTP_HOST: ${{ secrets.PROD_SFTP_HOST }}
+      PROD_SFTP_USER: ${{ secrets.PROD_SFTP_USER }}
+      PROD_SFTP_PASSWORD: ${{ secrets.PROD_SFTP_PASSWORD }}
+      PROD_SFTP_PATH: ${{ secrets.PROD_SFTP_PATH }}
+      PROD_SFTP_KNOWN_HOSTS: ${{ secrets.PROD_SFTP_KNOWN_HOSTS }}
+      STAGING_AUTH_USER: ${{ secrets.STAGING_AUTH_USER }}
+      STAGING_AUTH_PASSWORD: ${{ secrets.STAGING_AUTH_PASSWORD }}
+      STAGING_ACCESS_KEY: ${{ secrets.STAGING_ACCESS_KEY }}

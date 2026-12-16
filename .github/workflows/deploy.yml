@@ -1,0 +1,240 @@
+# Gemeinsames Deployment per SFTP (IONOS) – wiederverwendbarer Workflow.
+#
+# Projekte rufen ihn aus ihrer eigenen deploy.yml auf (Vorlage: vorlage/deploy.yml), immer mit festem
+# Commit. Auslöser und CI gehören dem Projekt; hier steht, was in allen Projekten gleich ist:
+#   Produktion nur aus main → Staging-Schutz → Upload → Gesundheitscheck
+#
+# Secrets, Variablen und der Aufbau auf dem Host stehen in der README. Ist eine Umgebung noch nicht
+# eingerichtet (Variable *_APP_URL fehlt), wird mit Hinweis übersprungen statt rot zu werden.
+#
+# github.* und vars.* sind hier die des aufrufenden Projekts; Secrets kommen nur an, wenn das Projekt
+# sie ausdrücklich übergibt.
+
+name: Deployment (gemeinsam)
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: staging oder production (leer = nach Branch, main → production, sonst staging)
+        type: string
+        default: ''
+      ref:
+        description: Commit, Branch oder Tag (leer = auslösender Stand)
+        type: string
+        default: ''
+      public_exclude:
+        description: Dateien in public/, die nie hochgeladen werden (lftp-Glob, durch Leerzeichen getrennt)
+        type: string
+        default: ''
+    # Alle optional: Es wird nur die eine Umgebung gebraucht. Fehlt davon etwas, bricht der Upload ab.
+    secrets:
+      STAGING_SFTP_HOST:
+        required: false
+      STAGING_SFTP_USER:
+        required: false
+      STAGING_SFTP_PASSWORD:
+        required: false
+      STAGING_SFTP_PATH:
+        required: false
+      STAGING_SFTP_KNOWN_HOSTS:
+        required: false
+      PROD_SFTP_HOST:
+        required: false
+      PROD_SFTP_USER:
+        required: false
+      PROD_SFTP_PASSWORD:
+        required: false
+      PROD_SFTP_PATH:
+        required: false
+      PROD_SFTP_KNOWN_HOSTS:
+        required: false
+      STAGING_AUTH_USER:
+        required: false
+      STAGING_AUTH_PASSWORD:
+        required: false
+      STAGING_ACCESS_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Vorgabe des Projekts (Run workflow), sonst nach Branch: main → production, sonst staging.
+      TARGET: ${{ inputs.target || (github.ref_name == 'main' && 'production' || 'staging') }}
+      # Präfix der Secrets und Variablen. Bewusst kein „PROD_X || STAGING_X“:
+      # Fehlt ein Secret, soll das Deployment abbrechen statt auf die andere
+      # Umgebung auszuweichen.
+      PREFIX: ${{ (inputs.target || (github.ref_name == 'main' && 'production' || 'staging')) == 'production' && 'PROD' || 'STAGING' }}
+    # Nie zwei Deployments auf dieselbe Umgebung gleichzeitig; ein laufendes
+    # wird nicht abgebrochen. Staging und Produktion blockieren sich nicht.
+    concurrency:
+      group: deploy-${{ inputs.target || (github.ref_name == 'main' && 'production' || 'staging') }}
+      cancel-in-progress: false
+    steps:
+      - name: Umgebung eingerichtet?
+        id: ready
+        env:
+          APP_URL: ${{ vars[format('{0}_APP_URL', env.PREFIX)] }}
+        run: |
+          case "$TARGET" in
+            staging|production) ;;
+            *) echo "::error::Unbekannte Umgebung: $TARGET (erlaubt: staging, production)"; exit 1 ;;
+          esac
+          if [ -z "$APP_URL" ]; then
+            echo "::notice::${PREFIX}_APP_URL fehlt – $TARGET ist noch nicht eingerichtet, Deployment übersprungen."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: steps.ready.outputs.ok == 'true'
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0   # für die Prüfung „in main enthalten“
+
+      - name: Produktion nur aus main
+        if: steps.ready.outputs.ok == 'true' && env.TARGET == 'production'
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$(git rev-parse --short HEAD) ist nicht in main enthalten – Produktion nimmt nur Stände aus main."
+            exit 1
+          fi
+          echo "✓ $(git rev-parse --short HEAD) ist in main enthalten"
+
+      - name: Staging-.htaccess (noindex, optional Schlüssel-Link oder Passwortschutz)
+        if: steps.ready.outputs.ok == 'true' && env.TARGET == 'staging'
+        env:
+          HTPASSWD: ${{ vars.STAGING_HTPASSWD }}
+          ACCESS_KEY: ${{ secrets.STAGING_ACCESS_KEY }}
+          APP_URL: ${{ vars.STAGING_APP_URL }}
+        run: |
+          if [ -n "$ACCESS_KEY" ] && ! [[ "$ACCESS_KEY" =~ ^[A-Za-z0-9]{16,}$ ]]; then
+            echo "::error::STAGING_ACCESS_KEY: nur Buchstaben und Ziffern, mindestens 16 Zeichen (z. B. openssl rand -hex 24)"
+            exit 1
+          fi
+          host=${APP_URL#*://}; host=${host%%/*}   # Cookie gilt nur für diese Domain
+          {
+            echo
+            echo '# --- Nur Staging (vom Deployment angehängt) ---'
+            echo '<IfModule mod_headers.c>'
+            echo '    Header set X-Robots-Tag "noindex, nofollow"'
+            echo '</IfModule>'
+            if [ -n "$ACCESS_KEY" ]; then
+              # Schlüssel-Link: <APP_URL>/?key=<Schlüssel> setzt das Cookie (1 Jahr, nur HTTPS, für Skripte
+              # unsichtbar) und leitet auf die Adresse ohne Parameter um. Ohne Cookie: 403 für alles.
+              # Cookie mit veraltetem Schlüssel: 403 und Cookie löschen (Laufzeit -1 = abgelaufen; der
+              # Wert „alt“ ist nur Platzhalter, leer darf er bei mod_rewrite nicht sein).
+              echo '<IfModule mod_rewrite.c>'
+              echo '    RewriteEngine On'
+              echo "    RewriteCond %{QUERY_STRING} (^|&)key=$ACCESS_KEY(&|\$)"
+              echo "    RewriteRule ^ %{REQUEST_URI}? [CO=staging_key:$ACCESS_KEY:$host:525600:/:secure:httponly,R=302,L]"
+              echo '    RewriteCond %{HTTP_COOKIE} (^|;\s*)staging_key='
+              echo "    RewriteCond %{HTTP_COOKIE} !(^|;\\s*)staging_key=$ACCESS_KEY(;|\$)"
+              echo "    RewriteRule ^ - [CO=staging_key:alt:$host:-1:/:secure:httponly,F]"
+              echo "    RewriteCond %{HTTP_COOKIE} !(^|;\\s*)staging_key=$ACCESS_KEY(;|\$)"
+              echo '    RewriteRule ^ - [F]'
+              echo '</IfModule>'
+              echo '<IfModule !mod_rewrite.c>'
+              echo '    Require all denied'
+              echo '</IfModule>'
+            fi
+            if [ -n "$HTPASSWD" ]; then
+              echo 'AuthType Basic'
+              echo 'AuthName "Staging"'
+              echo "AuthUserFile \"$HTPASSWD\""
+              echo 'Require valid-user'
+            fi
+          } >> public/.htaccess
+          echo "✓ public/.htaccess für Staging ergänzt$([ -n "$ACCESS_KEY" ] && echo ' (mit Schlüssel-Link)')$([ -n "$HTPASSWD" ] && echo ' (mit Passwortschutz)')"
+
+      - name: lftp installieren
+        if: steps.ready.outputs.ok == 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lftp
+
+      - name: Hochladen (${{ env.TARGET }})
+        if: steps.ready.outputs.ok == 'true'
+        env:
+          SFTP_HOST:        ${{ secrets[format('{0}_SFTP_HOST', env.PREFIX)] }}
+          SFTP_USER:        ${{ secrets[format('{0}_SFTP_USER', env.PREFIX)] }}
+          LFTP_PASSWORD:    ${{ secrets[format('{0}_SFTP_PASSWORD', env.PREFIX)] }}
+          SFTP_PATH:        ${{ secrets[format('{0}_SFTP_PATH', env.PREFIX)] }}
+          SFTP_KNOWN_HOSTS: ${{ secrets[format('{0}_SFTP_KNOWN_HOSTS', env.PREFIX)] }}
+          PUBLIC_EXCLUDE:   ${{ inputs.public_exclude }}
+        run: |
+          for v in SFTP_HOST SFTP_USER LFTP_PASSWORD SFTP_PATH SFTP_KNOWN_HOSTS; do
+            [ -n "${!v}" ] || { echo "::error::Secret ${PREFIX}_${v/LFTP_/SFTP_} fehlt"; exit 1; }
+          done
+
+          # Host-Schlüssel prüfen statt blind vertrauen (Schutz vor Man-in-the-Middle).
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SFTP_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+          set -f   # Muster wie *.map unverändert an lftp geben, nicht hier auflösen
+          excl=()
+          for g in $PUBLIC_EXCLUDE; do excl+=(--exclude-glob "$g"); done
+
+          lftp <<EOF
+          set cmd:fail-exit yes
+          set net:max-retries 3
+          set net:timeout 30
+          set sftp:connect-program "ssh -a -x -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+          open --env-password "sftp://$SFTP_USER@$SFTP_HOST"
+          cd "$SFTP_PATH"
+          mirror --reverse --delete --parallel=4 ${excl[*]} public public
+          bye
+          EOF
+          echo "✓ $(git rev-parse --short HEAD) nach $TARGET hochgeladen"
+
+      - name: Gesundheitscheck
+        if: steps.ready.outputs.ok == 'true'
+        env:
+          APP_URL:   ${{ vars[format('{0}_APP_URL', env.PREFIX)] }}
+          AUTH_USER: ${{ secrets[format('{0}_AUTH_USER', env.PREFIX)] }}
+          AUTH_PASS: ${{ secrets[format('{0}_AUTH_PASSWORD', env.PREFIX)] }}
+          ACCESS_KEY: ${{ secrets.STAGING_ACCESS_KEY }}
+        run: |
+          [ "$TARGET" = staging ] || ACCESS_KEY=''   # Schlüssel-Link gibt es nur auf Staging
+          auth=()
+          [ -n "$AUTH_USER" ] && auth=(-u "$AUTH_USER:$AUTH_PASS")
+          [ -n "$ACCESS_KEY" ] && auth+=(-b "staging_key=$ACCESS_KEY")
+          # Auch Verbindungsfehler wiederholen: IONOS bricht den TLS-Aufbau gelegentlich kurz ab, und
+          # --retry allein zählt das nicht als vorübergehend.
+          retry=(--retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 15)
+          # Die ausgelieferte Startseite muss genau der hochgeladenen entsprechen.
+          curl -sS --fail-with-body "${retry[@]}" "${auth[@]}" \
+            -o "$RUNNER_TEMP/index.html" "$APP_URL/"
+          if ! cmp -s "$RUNNER_TEMP/index.html" public/index.html; then
+            echo "::error::$APP_URL/ liefert nicht die hochgeladene index.html (Domain auf <SFTP_PATH>/public gesetzt?)"
+            exit 1
+          fi
+          echo "✓ $APP_URL/ liefert den Stand $(git rev-parse --short HEAD)"
+
+          if [ -n "$ACCESS_KEY" ]; then
+            # Schutz wirkt: ohne Cookie 403 (auch für Dateien) …
+            for path in / /config.json; do
+              code=$(curl -sS "${retry[@]}" -o /dev/null -w '%{http_code}' "$APP_URL$path")
+              if [ "$code" != 403 ]; then
+                echo "::error::$APP_URL$path ohne Schlüssel-Cookie: $code statt 403 – Schutz wirkt nicht (mod_rewrite bei IONOS aktiv?)"
+                exit 1
+              fi
+            done
+            # … und der Schlüssel-Link setzt das Cookie und leitet um.
+            headers=$(curl -sS "${retry[@]}" -o /dev/null -D - "$APP_URL/?key=$ACCESS_KEY")
+            if ! grep -qiE '^HTTP/[0-9.]+ 302' <<<"$headers" || ! grep -qi '^set-cookie: staging_key=' <<<"$headers"; then
+              echo "::error::Schlüssel-Link setzt kein Cookie oder leitet nicht um"
+              exit 1
+            fi
+            # Veralteter Schlüssel im Cookie: 403, und der Server löscht das Cookie.
+            headers=$(curl -sS "${retry[@]}" -o /dev/null -D - -b 'staging_key=veraltet' "$APP_URL/")
+            if ! grep -qiE '^HTTP/[0-9.]+ 403' <<<"$headers" || ! grep -qi '^set-cookie: staging_key=alt;.*expires=' <<<"$headers"; then
+              echo "::error::Cookie mit veraltetem Schlüssel wird nicht abgewiesen (403) oder nicht gelöscht"
+              exit 1
+            fi
+            echo "✓ Zugang nur mit Schlüssel-Link (ohne Cookie 403, veraltetes Cookie wird gelöscht)"
+          fi

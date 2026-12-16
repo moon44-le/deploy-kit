@@ -1,0 +1,2 @@
+# Nur für die Tests: liest die Skript-Schritte aus deploy.yml
+PyYAML==6.0.5
